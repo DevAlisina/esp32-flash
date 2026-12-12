@@ -8,6 +8,7 @@ import signal
 import socket
 import subprocess
 import time
+import termios
 import tty
 
 FLASH_SIZE = 4 * 1024 * 1024
@@ -45,6 +46,8 @@ class Board:
         self.flash.write_bytes(seed + b"\xff" * (FLASH_SIZE - len(seed)))
         self.master, self.slave = os.openpty()
         tty.setraw(self.slave)
+        os.set_blocking(self.master, False)
+        self.pending = bytearray()
         self.tty_path = self.directory / "serial"
         self.tty_path.unlink(missing_ok=True)
         self.tty_path.symlink_to(os.ttyname(self.slave))
@@ -111,6 +114,8 @@ class Board:
             self.release_at = None
             if not self.held:
                 self.control("en low")
+                self.pending.clear()
+                termios.tcflush(self.slave, termios.TCIOFLUSH)
                 self.held = True
                 self.event("reset-held")
         elif self.held and self.release_at is None:
@@ -138,11 +143,18 @@ class Board:
                 raise RuntimeError(f"ESP emulator exited: {self.process.returncode}")
             if self.release_at is not None and time.monotonic() >= self.release_at:
                 self.release_reset()
-            ready, _, _ = select.select([self.modem, self.master, self.uart], [], [], 0.01)
+            readers = [self.modem, self.master]
+            if len(self.pending) < 65536 or self.mode == "normal" or self.held:
+                readers.append(self.uart)
+            writers = [self.master] if self.pending and not self.held else []
+            ready, writable, _ = select.select(readers, writers, [], 0.01)
             if self.modem in ready:
                 self.update_lines(self.modem.recv(1)[0])
             if self.master in ready:
-                data = os.read(self.master, 65536)
+                try:
+                    data = os.read(self.master, 65536)
+                except BlockingIOError:
+                    data = b""
                 if data and not self.held:
                     self.uart.sendall(data)
             if self.uart in ready:
@@ -151,9 +163,15 @@ class Board:
                     raise RuntimeError("UART disconnected")
                 self.uart_log.write(data)
                 if not self.held:
-                    view = memoryview(data)
-                    while view:
-                        view = view[os.write(self.master, view):]
+                    self.pending.extend(data)
+                    if self.mode == "normal" and len(self.pending) > 65536:
+                        del self.pending[:-65536]
+            if self.master in writable and self.pending and not self.held:
+                try:
+                    count = os.write(self.master, self.pending)
+                    del self.pending[:count]
+                except BlockingIOError:
+                    pass
 
     def close(self):
         self.stop_chip()

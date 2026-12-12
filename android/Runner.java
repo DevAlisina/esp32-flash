@@ -217,9 +217,10 @@ public final class Runner extends Instrumentation {
         UsbManager manager = (UsbManager) context.getSystemService(Context.USB_SERVICE);
         UsbDevice target = device(manager);
         permission(manager, target);
-        try (UsbDeviceConnection connection = manager.openDevice(target)) {
-            if (connection == null || connection.getFileDescriptor() < 0)
-                throw new IOException("USB open failed");
+        UsbDeviceConnection connection = manager.openDevice(target);
+        if (connection == null) throw new IOException("USB open failed");
+        try {
+            if (connection.getFileDescriptor() < 0) throw new IOException("USB descriptor unavailable");
             int fd = connection.getFileDescriptor();
             log.append("USB 0403:6001 opened by application\n");
             esptool(fd, "no-reset", "write-flash", "0x0", image.getAbsolutePath());
@@ -230,6 +231,8 @@ public final class Runner extends Instrumentation {
                 !MessageDigest.isEqual(digest(image), digest(readback)))
                 throw new IOException("Flash readback differs");
             log.append("Flash readback SHA-256: ").append(hex(digest(readback))).append('\n');
+        } finally {
+            connection.close();
         }
     }
 }

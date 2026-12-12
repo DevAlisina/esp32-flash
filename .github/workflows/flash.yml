@@ -15,9 +15,9 @@ jobs:
     env:
       ANDROID_HOME: ${{ github.workspace }}/.cache/android-sdk
       ANDROID_SDK_ROOT: ${{ github.workspace }}/.cache/android-sdk
-      ANDROID_USER_HOME: ${{ runner.temp }}/android-user
-      ANDROID_EMULATOR_HOME: ${{ runner.temp }}/android-user
-      ANDROID_AVD_HOME: ${{ runner.temp }}/android-user/avd
+      ANDROID_USER_HOME: ${{ github.workspace }}/.state/android-user
+      ANDROID_EMULATOR_HOME: ${{ github.workspace }}/.state/android-user
+      ANDROID_AVD_HOME: ${{ github.workspace }}/.state/android-user/avd
       GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v4
@@ -34,14 +34,22 @@ jobs:
           distribution: temurin
           java-version: '17'
       - name: Cache Android SDK
-        uses: actions/cache@v4
+        id: sdk_cache
+        uses: actions/cache/restore@v4
         with:
           path: .cache/android-sdk
           key: android-sdk-linux-15859902-api34-ndk27d-build35-v1
       - name: Android SDK
         run: bash ci/sdk.sh
+      - name: Save Android SDK cache
+        if: steps.sdk_cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: .cache/android-sdk
+          key: android-sdk-linux-15859902-api34-ndk27d-build35-v1
       - name: Cache ESP emulator
-        uses: actions/cache@v4
+        id: esp_cache
+        uses: actions/cache/restore@v4
         with:
           path: .cache/esp-emu
           key: esp-emu-linux-x86_64-1.5.0
@@ -53,13 +61,26 @@ jobs:
             echo '6913e0dca08023ed0e298499a05ef05518feecfca8c6812ca93ebd9fe5adb9c9  '"$RUNNER_TEMP/esp-emu.tar.gz" | sha256sum -c -
             tar -xzf "$RUNNER_TEMP/esp-emu.tar.gz" -C .cache/esp-emu
           fi
+      - name: Save ESP emulator cache
+        if: steps.esp_cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: .cache/esp-emu
+          key: esp-emu-linux-x86_64-1.5.0
       - name: Cache ESP firmware
-        uses: actions/cache@v4
+        id: fw_cache
+        uses: actions/cache/restore@v4
         with:
           path: .cache/firmware
           key: esp32c3-firmware-idf-5.5.2-${{ hashFiles('firmware/**', 'ci/firmware.sh') }}
       - name: Build firmware
         run: bash ci/firmware.sh
+      - name: Save ESP firmware cache
+        if: steps.fw_cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: .cache/firmware
+          key: esp32c3-firmware-idf-5.5.2-${{ hashFiles('firmware/**', 'ci/firmware.sh') }}
       - name: Lumina release
         id: lumina
         run: |

@@ -80,7 +80,7 @@ if [[ -s .cache/lumina/cache.tar ]]; then
 fi
 timeout 1500 adb shell am instrument -w -r -e bootstrap_sha "$BOOTSTRAP_SHA" \
   org.espflash.integration/.Runner | tee out/instrumentation.log
-grep -Fx 'INSTRUMENTATION_RESULT: result=PASS' out/instrumentation.log
+tr -d '\r' < out/instrumentation.log | grep -Fx 'INSTRUMENTATION_RESULT: result=PASS'
 python3 host/verify.py "$state"
 mkdir -p .cache/lumina
 adb exec-out run-as org.espflash.integration tar -cf - -C files/cache . > .cache/lumina/cache.tar
