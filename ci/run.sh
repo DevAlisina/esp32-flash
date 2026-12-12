@@ -56,6 +56,10 @@ cleanup() {
     timeout 15 adb shell dumpsys usb >out/android-usb.log 2>&1 || true
   fi
   [[ -z "$logcat" ]] || kill "$logcat" 2>/dev/null || true
+  if [[ "$rc" != 0 && -n "$emu" && "$mode" == prepare ]]; then
+    timeout 15 adb logcat -d -t 500 >out/prepare-android-logcat.log 2>&1 || true
+    timeout 15 adb shell -T mount >out/prepare-android-mounts.log 2>&1 || true
+  fi
   stop_emulator
   if [[ "$mode" == prepare && "$rc" == 0 && "$snapshot_ready" == true ]]; then
     mkdir -p .cache/avd
@@ -105,14 +109,18 @@ start_emulator() {
 }
 
 boot() {
-  local deadline=$((SECONDS + $1)) last=0 status= value=
+  local deadline=$((SECONDS + $1)) last=0 status= value= current_boot=
+  local previous_boot="${2:-}"
   while (( SECONDS < deadline )); do
     kill -0 "$emu" && kill -0 "$board" || return 1
     status=$(timeout 5 adb get-state 2>&1 || true)
     if [[ "$status" == device ]]; then
       value=$(timeout 5 adb shell -T getprop sys.boot_completed 2>&1 || true)
       if [[ "$(printf '%s' "$value" | tr -d '\r\n')" == 1 ]]; then
-        timeout 15 adb shell -T pm path android >/dev/null && return 0
+        current_boot=$(timeout 5 adb shell -T cat /proc/sys/kernel/random/boot_id 2>/dev/null | tr -d '\r\n' || true)
+        if [[ -z "$previous_boot" || ( -n "$current_boot" && "$current_boot" != "$previous_boot" ) ]]; then
+          timeout 15 adb shell -T pm path android >/dev/null && return 0
+        fi
       fi
     fi
     if (( SECONDS - last >= 15 )); then
@@ -131,30 +139,58 @@ boot() {
   return 124
 }
 
-wait_adb() {
-  timeout 60 adb wait-for-device
+wait_uid() {
+  local expected="$1" deadline=$((SECONDS + 60)) uid=
+  while (( SECONDS < deadline )); do
+    uid=$(timeout 5 adb shell -T id -u 2>/dev/null | tr -d '\r\n' || true)
+    [[ "$uid" != "$expected" ]] || return 0
+    sleep 1
+  done
+  return 1
 }
+
+reboot_guest() {
+  local previous_boot
+  previous_boot=$(timeout 10 adb shell -T cat /proc/sys/kernel/random/boot_id | tr -d '\r\n')
+  test -n "$previous_boot"
+  timeout 30 adb reboot
+  boot 360 "$previous_boot"
+}
+
 usb_feature() {
-  timeout 15 adb shell -T pm list features | tr -d '\r' | grep -Fxq 'feature:android.hardware.usb.host'
+  timeout 15 adb shell -T pm list features | tr -d '\r' | grep -Fx 'feature:android.hardware.usb.host' >/dev/null
 }
+
 enable_usb_host() {
   if usb_feature; then return; fi
   echo "Configuring USB Host feature"
   adb root
-  wait_adb
-  if ! adb remount; then
-    adb disable-verity
-    adb reboot
-    boot 360
+  wait_uid 0
+  adb disable-verity
+  reboot_guest
+  adb root
+  wait_uid 0
+
+  local remount_output
+  remount_output=$(adb remount 2>&1) || {
+    printf '%s\n' "$remount_output"
+    return 1
+  }
+  printf '%s\n' "$remount_output"
+  if grep -qiE 'reboot (your device|the device|for|to)|reboot.*required' <<< "$remount_output"; then
+    reboot_guest
     adb root
-    wait_adb
+    wait_uid 0
     adb remount
   fi
-  adb push android/usb-host.xml /system/etc/permissions/esp32-flash-usb-host.xml
-  adb reboot
-  boot 360
+
+  local feature_path=/system/etc/permissions/esp32-flash-usb-host.xml
+  adb push android/usb-host.xml "$feature_path"
+  adb shell -T chmod 0644 "$feature_path"
+  adb shell -T cat "$feature_path" | tr -d '\r' | cmp - android/usb-host.xml
+  reboot_guest
   adb unroot
-  wait_adb
+  wait_uid 2000
   usb_feature
 }
 
