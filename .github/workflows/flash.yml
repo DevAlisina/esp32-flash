@@ -47,6 +47,14 @@ jobs:
         with:
           path: .cache/android-sdk
           key: android-sdk-linux-15859902-api34-ndk27d-build35-v1
+      - name: Cache Android API 37
+        id: api37_cache
+        uses: actions/cache@v4
+        with:
+          path: .cache/android-sdk/platforms/android-37
+          key: android-platform-37-linux-v1
+      - name: Android API 37
+        run: sdkmanager --sdk_root="$ANDROID_HOME" --install 'platforms;android-37'
       - name: Cache ESP emulator
         id: esp_cache
         uses: actions/cache/restore@v4
@@ -90,15 +98,65 @@ jobs:
           echo "BOOTSTRAP_SHA=$bootstrap" >> "$GITHUB_ENV"
           echo "snapshot=$bootstrap-$db" >> "$GITHUB_OUTPUT"
       - name: Cache Lumina archives
-        uses: actions/cache@v4
+        id: lumina_cache
+        uses: actions/cache/restore@v4
         with:
           path: .cache/lumina
           key: lumina-x86_64-${{ steps.lumina.outputs.snapshot }}
           restore-keys: lumina-x86_64-
+      - name: Cache RealExe
+        id: realexe_cache
+        uses: actions/cache/restore@v4
+        with:
+          path: .cache/realexe
+          key: realexe-x86_64-v1.0.0-jitpack-v1
+      - name: RealExe
+        run: bash ci/realexe.sh
+      - name: Save RealExe cache
+        if: steps.realexe_cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: .cache/realexe
+          key: realexe-x86_64-v1.0.0-jitpack-v1
+      - name: Cache Android APK
+        id: apk_cache
+        uses: actions/cache/restore@v4
+        with:
+          path: out/flash.apk
+          key: flash-apk-api37-realexe1.0.0-${{ hashFiles('android/**', 'ci/realexe.sh', '.cache/firmware/target.bin', '.cache/realexe/librealexe.so') }}
       - name: Build Android test APK
+        if: steps.apk_cache.outputs.cache-hit != 'true'
         run: bash android/build.sh
+      - name: Save Android APK cache
+        if: steps.apk_cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: out/flash.apk
+          key: ${{ steps.apk_cache.outputs.cache-primary-key }}
+      - name: Cache Android snapshot
+        id: avd_cache
+        uses: actions/cache/restore@v4
+        with:
+          path: .cache/avd
+          key: avd-api34-x86_64-12g-${{ hashFiles('ci/run.sh', 'android/usb-host.xml', 'host/modem.c', '.cache/android-sdk/emulator/package.xml', '.cache/android-sdk/system-images/android-34/google_apis/x86_64/package.xml') }}
+      - name: Prepare Android snapshot
+        id: prepare
+        if: steps.avd_cache.outputs.cache-hit != 'true'
+        run: bash ci/run.sh prepare
+      - name: Save Android snapshot
+        if: steps.prepare.outputs.ready == 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: .cache/avd
+          key: ${{ steps.avd_cache.outputs.cache-primary-key }}
       - name: USB firmware flash
-        run: bash ci/run.sh
+        run: bash ci/run.sh test
+      - name: Save Lumina archives
+        if: always() && steps.lumina_cache.outputs.cache-hit != 'true' && hashFiles('.cache/lumina/cache.tar') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: .cache/lumina
+          key: ${{ steps.lumina_cache.outputs.cache-primary-key }}
       - name: Test results
         if: always()
         uses: actions/upload-artifact@v4

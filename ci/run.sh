@@ -1,27 +1,78 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
-mkdir -p .state out
-state="$PWD/.state"
+mode="$1"
+case "$mode" in prepare|test) ;; *) exit 2 ;; esac
+mkdir -p .state out "$ANDROID_USER_HOME" "$ANDROID_AVD_HOME"
+state="$PWD/.state/board"
+rm -rf "$state"
+mkdir -p "$state"
+export ANDROID_SERIAL=emulator-5554
+mkdir -p "$HOME/.android"
+# Both emulator and adb use the same per-run key.
+if [[ ! -s "$HOME/.android/adbkey" ]]; then
+  adb keygen "$HOME/.android/adbkey"
+fi
+cp "$HOME/.android/adbkey" "$HOME/.android/adbkey.pub" "$ANDROID_USER_HOME/"
+export ADB_VENDOR_KEYS="$HOME/.android/adbkey"
+sudo chmod a+rw /dev/kvm
+adb kill-server
+adb start-server
 cc -O2 -Wall -Wextra -Werror -fPIC -shared host/modem.c -ldl -o "$state/modem.so"
 esp=$(find "$PWD/.cache/esp-emu" -type f -name esp-emu -print -quit)
 test -x "$esp"
 python3 host/board.py --emulator "$esp" --seed .cache/firmware/baseline.bin --state "$state" \
-  >out/board.log 2>&1 &
+  >"out/$mode-board.log" 2>&1 &
 board=$!
 emu=
+logcat=
+snapshot_ready=false
+app=org.espflash.integration
+
+stop_emulator() {
+  if [[ -n "$emu" ]]; then
+    timeout 15 adb -s emulator-5554 emu kill >/dev/null 2>&1 || kill "$emu" 2>/dev/null || true
+    local deadline=$((SECONDS + 45))
+    while kill -0 "$emu" 2>/dev/null; do
+      if (( SECONDS >= deadline )); then kill -KILL "$emu" 2>/dev/null || true; break; fi
+      sleep 1
+    done
+    wait "$emu" 2>/dev/null || true
+    emu=
+  fi
+}
 cleanup() {
   rc=$?
   trap - EXIT
-  if [[ -n "$emu" ]]; then
-    timeout 15 adb emu kill >/dev/null 2>&1 || kill "$emu" 2>/dev/null || true
-    wait "$emu" 2>/dev/null || true
+  if [[ "$mode" == test && -n "$emu" ]]; then
+    mkdir -p .cache/lumina
+    if timeout 120 adb exec-out run-as "$app" tar -cf - -C files/cache . > .cache/lumina/cache.tar.tmp; then
+      if tar -tf .cache/lumina/cache.tar.tmp >/dev/null; then
+        mv .cache/lumina/cache.tar.tmp .cache/lumina/cache.tar
+      fi
+    fi
+    rm -f .cache/lumina/cache.tar.tmp
+    timeout 15 adb logcat -d -t 1000 >out/android-logcat.log 2>&1 || true
+    timeout 15 adb shell dumpsys usb >out/android-usb.log 2>&1 || true
+  fi
+  [[ -z "$logcat" ]] || kill "$logcat" 2>/dev/null || true
+  stop_emulator
+  if [[ "$mode" == prepare && "$rc" == 0 && "$snapshot_ready" == true ]]; then
+    mkdir -p .cache/avd
+    cp -a --sparse=always "$ANDROID_AVD_HOME/." .cache/avd/
+    echo "ready=true" >> "$GITHUB_OUTPUT"
+  elif [[ "$mode" == prepare ]]; then
+    echo "ready=false" >> "$GITHUB_OUTPUT"
   fi
   kill "$board" 2>/dev/null || true
   wait "$board" 2>/dev/null || true
   for log in esp-emulator.log uart.log events.jsonl; do
-    if [[ -f "$state/$log" ]]; then cp "$state/$log" out/; fi
+    [[ ! -f "$state/$log" ]] || cp "$state/$log" "out/$mode-$log"
   done
+  if [[ "$rc" != 0 ]]; then
+    tail -n 100 "out/$mode-android-emulator.log" 2>/dev/null || true
+    adb devices -l || true
+  fi
   exit "$rc"
 }
 trap cleanup EXIT
@@ -31,56 +82,121 @@ for ((i=0;i<300;i++)); do
   sleep 0.1
 done
 test -e "$state/ready"
-mkdir -p "$ANDROID_USER_HOME" "$ANDROID_AVD_HOME"
-echo no | avdmanager create avd --force -n esp32-flash \
-  -k 'system-images;android-34;google_apis;x86_64' --path "$ANDROID_AVD_HOME/esp32-flash.avd"
-sed -i '/^disk.dataPartition.size=/d' "$ANDROID_AVD_HOME/esp32-flash.avd/config.ini"
-printf '\ndisk.dataPartition.size=12G\n' >> "$ANDROID_AVD_HOME/esp32-flash.avd/config.ini"
-sudo chmod a+rw /dev/kvm
-adb start-server
-ESP32_SERIAL_TTY="$state/serial" ESP32_MODEM_SOCKET="$state/modem.sock" \
-LD_PRELOAD="$state/modem.so" \
-emulator -avd esp32-flash -port 5554 -no-window -no-audio -no-boot-anim \
-  -no-snapshot -writable-system -partition-size 12288 -gpu swiftshader_indirect \
-  -qemu -device qemu-xhci,id=flashusb \
-  -chardev serial,id=flashuart,path="$state/serial" \
-  -device usb-serial,bus=flashusb.0,chardev=flashuart \
-  >out/android-emulator.log 2>&1 &
-emu=$!
+
+create_avd() {
+  rm -rf "$ANDROID_AVD_HOME"
+  mkdir -p "$ANDROID_AVD_HOME"
+  echo no | avdmanager create avd --force -n esp32-flash \
+    -k 'system-images;android-34;google_apis;x86_64' --path "$ANDROID_AVD_HOME/esp32-flash.avd"
+  sed -i '/^disk.dataPartition.size=/d' "$ANDROID_AVD_HOME/esp32-flash.avd/config.ini"
+  printf '\ndisk.dataPartition.size=12G\n' >> "$ANDROID_AVD_HOME/esp32-flash.avd/config.ini"
+}
+start_emulator() {
+  export ANDROID_SERIAL=emulator-5554
+  ESP32_SERIAL_TTY="$state/serial" ESP32_MODEM_SOCKET="$state/modem.sock" \
+  LD_PRELOAD="$state/modem.so" \
+  emulator -avd esp32-flash -port 5554 -no-window -no-audio -no-boot-anim -no-metrics \
+    -no-snapshot-save -writable-system -partition-size 12288 -gpu swiftshader_indirect "$@" \
+    -qemu -device qemu-xhci,id=flashusb \
+    -chardev serial,id=flashuart,path="$state/serial" \
+    -device usb-serial,bus=flashusb.0,chardev=flashuart \
+    >>"out/$mode-android-emulator.log" 2>&1 &
+  emu=$!
+}
+
 boot() {
-  local deadline=$((SECONDS + 360))
-  until [[ "$(timeout 5 adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" == 1 ]]; do
-    kill -0 "$emu"
-    kill -0 "$board"
-    (( SECONDS < deadline )) || return 124
+  local deadline=$((SECONDS + $1)) last=0 status= value=
+  while (( SECONDS < deadline )); do
+    kill -0 "$emu" && kill -0 "$board" || return 1
+    status=$(timeout 5 adb get-state 2>&1 || true)
+    if [[ "$status" == device ]]; then
+      value=$(timeout 5 adb shell -T getprop sys.boot_completed 2>&1 || true)
+      if [[ "$(printf '%s' "$value" | tr -d '\r\n')" == 1 ]]; then
+        timeout 15 adb shell -T pm path android >/dev/null && return 0
+      fi
+    fi
+    if (( SECONDS - last >= 15 )); then
+      last=$SECONDS
+      printf 'ADB %s: %s; boot=%s\n' "$ANDROID_SERIAL" "$status" "$value"
+      adb devices -l
+      if [[ "$status" != device && "$ANDROID_SERIAL" == emulator-5554 ]]; then
+        timeout 5 adb connect 127.0.0.1:5555 || true
+        if [[ "$(timeout 5 adb -s 127.0.0.1:5555 get-state 2>/dev/null || true)" == device ]]; then
+          export ANDROID_SERIAL=127.0.0.1:5555
+        fi
+      fi
+    fi
     sleep 2
   done
+  return 124
 }
-boot
-adb root
-adb wait-for-device
-if ! adb remount; then
-  adb disable-verity
-  adb reboot
-  boot
+
+wait_adb() {
+  timeout 60 adb wait-for-device
+}
+usb_feature() {
+  timeout 15 adb shell -T pm list features | tr -d '\r' | grep -Fxq 'feature:android.hardware.usb.host'
+}
+enable_usb_host() {
+  if usb_feature; then return; fi
+  echo "Configuring USB Host feature"
   adb root
-  adb wait-for-device
-  adb remount
+  wait_adb
+  if ! adb remount; then
+    adb disable-verity
+    adb reboot
+    boot 360
+    adb root
+    wait_adb
+    adb remount
+  fi
+  adb push android/usb-host.xml /system/etc/permissions/esp32-flash-usb-host.xml
+  adb reboot
+  boot 360
+  adb unroot
+  wait_adb
+  usb_feature
+}
+
+if [[ "$mode" == test && -s .cache/avd/esp32-flash.avd/snapshots/clean_boot/snapshot.pb ]]; then
+  cp -a --sparse=always .cache/avd/. "$ANDROID_AVD_HOME/"
+  start_emulator -snapshot clean_boot
+  if ! boot 120; then
+    echo "Snapshot restore unavailable; starting clean AVD"
+    stop_emulator
+    adb disconnect 127.0.0.1:5555 || true
+    create_avd
+    start_emulator -no-snapshot-load
+    boot 360
+  fi
+else
+  create_avd
+  start_emulator -no-snapshot-load
+  boot 360
 fi
-adb push android/usb-host.xml /system/etc/permissions/esp32-flash-usb-host.xml
-adb reboot
-boot
-adb unroot
-adb wait-for-device
-adb shell input keyevent 82
+echo "Android boot complete"
+enable_usb_host
+adb shell -T input keyevent 82
+if [[ "$mode" == prepare ]]; then
+  adb shell -T sync
+  result=$(timeout 120 adb -s emulator-5554 emu avd snapshot save clean_boot 2>&1 || true)
+  printf '%s\n' "$result"
+  if [[ "$result" == *OK* && "$result" != *KO* &&
+        -s "$ANDROID_AVD_HOME/esp32-flash.avd/snapshots/clean_boot/snapshot.pb" ]]; then
+    snapshot_ready=true
+  fi
+  exit 0
+fi
+
+echo "Installing instrumentation APK"
 adb install -r out/flash.apk
 if [[ -s .cache/lumina/cache.tar ]]; then
-  adb shell run-as org.espflash.integration mkdir -p files/cache
-  adb shell -T run-as org.espflash.integration tar -xf - -C files/cache < .cache/lumina/cache.tar
+  adb shell run-as "$app" mkdir -p files/cache
+  adb shell -T run-as "$app" tar -xf - -C files/cache < .cache/lumina/cache.tar
 fi
+adb logcat -s ESP32Flash:I '*:S' &
+logcat=$!
 timeout 1500 adb shell am instrument -w -r -e bootstrap_sha "$BOOTSTRAP_SHA" \
-  org.espflash.integration/.Runner | tee out/instrumentation.log
+  "$app/.Runner" | tee out/instrumentation.log
 tr -d '\r' < out/instrumentation.log | grep -Fx 'INSTRUMENTATION_RESULT: result=PASS'
 python3 host/verify.py "$state"
-mkdir -p .cache/lumina
-adb exec-out run-as org.espflash.integration tar -cf - -C files/cache . > .cache/lumina/cache.tar

@@ -12,8 +12,8 @@ import termios
 import tty
 
 FLASH_SIZE = 4 * 1024 * 1024
-UART = ("127.0.0.1", 5560)
-CONTROL = ("127.0.0.1", 5561)
+UART = ("127.0.0.1", 18080)
+CONTROL = ("127.0.0.1", 18081)
 EN_RELEASE_DELAY = 0.015
 
 

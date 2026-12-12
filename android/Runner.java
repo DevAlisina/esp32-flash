@@ -41,7 +41,10 @@ public final class Runner extends Instrumentation {
             home = directory(root, "h");
             temp = directory(root, "t");
             cache = directory(root, "cache");
+            log.append("Installing Lumina bootstrap\n");
+            android.util.Log.i("ESP32Flash", "Installing Lumina bootstrap");
             bootstrap();
+            android.util.Log.i("ESP32Flash", "Installing Lumina packages");
             command(900, "pacman", "-Syu", "--noconfirm", "--cachedir",
                     cache.getAbsolutePath(), "esptool-usbfd", "libusbserial");
             command(30, "pacman", "-Q", "libusbserial", "esptool-usbfd");
@@ -50,6 +53,7 @@ public final class Runner extends Instrumentation {
                  OutputStream out = new FileOutputStream(image)) {
                 copy(in, out);
             }
+            android.util.Log.i("ESP32Flash", "Flashing ESP32");
             flash(image);
             result.putString("result", "PASS");
             finishResult(Activity.RESULT_OK, result);
@@ -133,14 +137,23 @@ public final class Runner extends Instrumentation {
         env.put("PATH", new File(prefix, "bin") + ":/system/bin");
         env.put("HOME", home.getAbsolutePath());
         env.put("TMPDIR", temp.getAbsolutePath());
+        env.put("TMP", temp.getAbsolutePath());
+        env.put("TEMP", temp.getAbsolutePath());
+        env.put("TEMPDIR", temp.getAbsolutePath());
+        File realexe = new File(context.getApplicationInfo().nativeLibraryDir, "librealexe.so");
+        if (!realexe.isFile()) throw new IllegalStateException("Missing RealExe native library");
+        env.put("LD_PRELOAD", realexe.getAbsolutePath());
         env.put("LUMINA_ROOT", prefix.getAbsolutePath());
         return env;
     }
 
     private void command(int timeout, String... args) throws Exception {
         args[0] = new File(prefix, "bin/" + args[0]).getAbsolutePath();
+        List<String> argv = new ArrayList<>();
+        argv.add("/system/bin/linker64");
+        argv.addAll(Arrays.asList(args));
         File output = new File(temp, "command.log");
-        ProcessBuilder builder = new ProcessBuilder(args).directory(home)
+        ProcessBuilder builder = new ProcessBuilder(argv).directory(home)
                 .redirectErrorStream(true).redirectOutput(output);
         builder.environment().putAll(environment());
         Process p = builder.start();
@@ -178,12 +191,17 @@ public final class Runner extends Instrumentation {
                 new Intent(ACTION).setPackage(context.getPackageName()),
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_MUTABLE);
         try {
+            android.app.UiAutomation automation = getUiAutomation();
+            android.accessibilityservice.AccessibilityServiceInfo info = automation.getServiceInfo();
+            info.flags |= android.accessibilityservice.AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS;
+            automation.setServiceInfo(info);
             manager.requestPermission(device, pending);
             long deadline = SystemClock.elapsedRealtime() + 30000;
             while (!done.await(250, TimeUnit.MILLISECONDS) && SystemClock.elapsedRealtime() < deadline) {
-                AccessibilityNodeInfo root = getUiAutomation().getRootInActiveWindow();
+                AccessibilityNodeInfo root = automation.getRootInActiveWindow();
                 if (root == null) continue;
                 try {
+                    if (!"com.android.systemui".contentEquals(root.getPackageName())) continue;
                     for (AccessibilityNodeInfo node : root.findAccessibilityNodeInfosByViewId("android:id/button1")) {
                         if (node.isEnabled()) node.performAction(AccessibilityNodeInfo.ACTION_CLICK);
                         node.recycle();
@@ -200,7 +218,8 @@ public final class Runner extends Instrumentation {
 
     private void esptool(int fd, String after, String... operation) throws Exception {
         List<String> args = new ArrayList<>(Arrays.asList(
-                "/system/bin/sh", new File(prefix, "bin/esptool-usbfd").getAbsolutePath(),
+                "/system/bin/linker64", new File(prefix, "bin/python3").getAbsolutePath(),
+                "-m", "esptool_usbfd",
                 "--chip", "esp32c3", "--port", "usbfd://198", "--baud", "115200",
                 "--before", "default-reset", "--after", after));
         args.addAll(Arrays.asList(operation));
