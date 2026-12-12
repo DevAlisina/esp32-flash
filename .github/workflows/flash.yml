@@ -47,14 +47,24 @@ jobs:
         with:
           path: .cache/android-sdk
           key: android-sdk-linux-15859902-api34-ndk27d-build35-v1
-      - name: Cache Android API 37
-        id: api37_cache
-        uses: actions/cache@v4
+      - name: Cache Android API 36
+        id: api36_cache
+        uses: actions/cache/restore@v4
         with:
-          path: .cache/android-sdk/platforms/android-37
-          key: android-platform-37-linux-v1
-      - name: Android API 37
-        run: sdkmanager --sdk_root="$ANDROID_HOME" --install 'platforms;android-37'
+          path: |
+            .cache/android-sdk/platforms/android-36
+            .cache/android-sdk/build-tools/36.0.0
+          key: android-platform-36-build36-linux-v1
+      - name: Android API 36
+        run: sdkmanager --sdk_root="$ANDROID_HOME" --install 'platforms;android-36' 'build-tools;36.0.0'
+      - name: Save Android API 36 cache
+        if: steps.api36_cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            .cache/android-sdk/platforms/android-36
+            .cache/android-sdk/build-tools/36.0.0
+          key: android-platform-36-build36-linux-v1
       - name: Cache ESP emulator
         id: esp_cache
         uses: actions/cache/restore@v4
@@ -123,7 +133,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: out/flash.apk
-          key: flash-apk-api37-realexe1.0.0-${{ hashFiles('android/**', 'ci/realexe.sh', '.cache/firmware/target.bin', '.cache/realexe/librealexe.so') }}
+          key: flash-apk-api36-realexe1.0.0-${{ hashFiles('android/**', 'ci/realexe.sh', '.cache/firmware/target.bin', '.cache/realexe/librealexe.so') }}
       - name: Build Android test APK
         if: steps.apk_cache.outputs.cache-hit != 'true'
         run: bash android/build.sh

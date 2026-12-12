@@ -4,8 +4,8 @@ cd "$(dirname "$0")/.."
 mkdir -p out
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-tools="$ANDROID_HOME/build-tools/35.0.0"
-platform="$ANDROID_HOME/platforms/android-37/android.jar"
+tools="$ANDROID_HOME/build-tools/36.0.0"
+platform="$ANDROID_HOME/platforms/android-36/android.jar"
 cc="$ANDROID_HOME/ndk/27.3.13750724/toolchains/llvm/prebuilt/linux-x86_64/bin/x86_64-linux-android29-clang"
 mkdir -p "$work/classes" "$work/dex" "$work/apk/lib/x86_64" "$work/assets"
 cp .cache/firmware/target.bin "$work/assets/firmware.bin"
