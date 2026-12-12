@@ -148,7 +148,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: .cache/avd
-          key: avd-api34-x86_64-12g-${{ hashFiles('ci/run.sh', 'android/usb-host.xml', 'host/modem.c', '.cache/android-sdk/emulator/package.xml', '.cache/android-sdk/system-images/android-34/google_apis/x86_64/package.xml') }}
+          key: avd-api34-x86_64-12g-${{ hashFiles('ci/run.sh', 'host/qmp.py', 'android/usb-host.xml', 'host/modem.c', '.cache/android-sdk/emulator/package.xml', '.cache/android-sdk/system-images/android-34/google_apis/x86_64/package.xml') }}
       - name: Prepare Android snapshot
         id: prepare
         if: steps.avd_cache.outputs.cache-hit != 'true'

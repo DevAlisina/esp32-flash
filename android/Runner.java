@@ -152,7 +152,7 @@ public final class Runner extends Instrumentation {
         List<String> argv = new ArrayList<>();
         argv.add("/system/bin/linker64");
         argv.addAll(Arrays.asList(args));
-        File output = new File(temp, "command.log");
+        File output = new File(temp, args[0].substring(args[0].lastIndexOf('/') + 1) + "-" + args[1].replaceAll("[^A-Za-z0-9-]", "_") + ".log");
         ProcessBuilder builder = new ProcessBuilder(argv).directory(home)
                 .redirectErrorStream(true).redirectOutput(output);
         builder.environment().putAll(environment());
@@ -220,15 +220,27 @@ public final class Runner extends Instrumentation {
         List<String> args = new ArrayList<>(Arrays.asList(
                 "/system/bin/linker64", new File(prefix, "bin/python3").getAbsolutePath(),
                 "-m", "esptool_usbfd",
-                "--chip", "esp32c3", "--port", "usbfd://198", "--baud", "115200",
+                "--trace", "--chip", "esp32c3", "--port", "usbfd://198", "--baud", "115200",
                 "--before", "default-reset", "--after", after));
         args.addAll(Arrays.asList(operation));
-        String[] env = environment().entrySet().stream()
+        Map<String, String> processEnv = environment();
+        processEnv.put("LIBUSB_DEBUG", "4");
+        String[] env = processEnv.entrySet().stream()
                 .map(e -> e.getKey() + "=" + e.getValue()).toArray(String[]::new);
-        File output = new File(temp, "esptool.log");
+        File output = new File(temp, "esptool-" + operation[0] + ".log");
         int rc = spawn(fd, args.toArray(new String[0]), env, output.getAbsolutePath(), 300);
         log.append(args).append('\n');
-        if (output.isFile()) log.append(read(output)).append('\n');
+        if (output.isFile()) {
+            log.append("Trace: ").append(output.getName()).append(" (")
+                    .append(output.length()).append(" bytes)\n");
+            try (RandomAccessFile trace = new RandomAccessFile(output, "r")) {
+                int size = (int) Math.min(trace.length(), 12000);
+                byte[] tail = new byte[size];
+                trace.seek(trace.length() - size);
+                trace.readFully(tail);
+                log.append(new String(tail, java.nio.charset.StandardCharsets.UTF_8)).append('\n');
+            }
+        }
         if (rc != 0) throw new IOException("esptool exit " + rc);
     }
 

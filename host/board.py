@@ -15,6 +15,7 @@ FLASH_SIZE = 4 * 1024 * 1024
 UART = ("127.0.0.1", 18080)
 CONTROL = ("127.0.0.1", 18081)
 EN_RELEASE_DELAY = 0.015
+QUEUE_LIMIT = 256 * 1024
 
 
 def connect(address, process, timeout=25):
@@ -48,6 +49,7 @@ class Board:
         tty.setraw(self.slave)
         os.set_blocking(self.master, False)
         self.pending = bytearray()
+        self.to_chip = bytearray()
         self.tty_path = self.directory / "serial"
         self.tty_path.unlink(missing_ok=True)
         self.tty_path.symlink_to(os.ttyname(self.slave))
@@ -58,6 +60,10 @@ class Board:
         self.log = (self.directory / "esp-emulator.log").open("ab", buffering=0)
         self.uart_log = (self.directory / "uart.log").open("ab", buffering=0)
         self.events = (self.directory / "events.jsonl").open("a", buffering=1)
+        self.tx_log = (self.directory / "uart-tx.bin").open("ab", buffering=0)
+        self.delivered_log = (self.directory / "uart-delivered.bin").open("ab", buffering=0)
+        self.trace = (self.directory / "uart-trace.jsonl").open("a", buffering=1)
+        self.started = time.monotonic()
         self.process = self.uart = None
         self.flags = 0
         self.held = False
@@ -65,7 +71,12 @@ class Board:
         self.mode = None
 
     def event(self, kind, **fields):
-        self.events.write(json.dumps({"event": kind, **fields}) + "\n")
+        self.events.write(json.dumps({"event": kind, "t": time.monotonic() - self.started, **fields}) + "\n")
+
+    def traffic(self, direction, data):
+        self.trace.write(json.dumps({"t": time.monotonic() - self.started,
+                                     "mode": self.mode, "direction": direction,
+                                     "size": len(data), "hex": data.hex()}) + "\n")
 
     def control(self, command):
         with connect(CONTROL, self.process) as conn:
@@ -100,7 +111,8 @@ class Board:
             "--control-tcp", f"{CONTROL[0]}:{CONTROL[1]}",
         ], stdin=subprocess.DEVNULL, stdout=self.log, stderr=subprocess.STDOUT)
         self.uart = connect(UART, self.process)
-        self.uart.settimeout(5)
+        self.uart.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        self.uart.setblocking(False)
         self.control("ping")
         self.mode = mode
         self.event("boot", mode=mode)
@@ -114,7 +126,9 @@ class Board:
             self.release_at = None
             if not self.held:
                 self.control("en low")
+                self.event("reset-flush", to_host=len(self.pending), to_chip=len(self.to_chip))
                 self.pending.clear()
+                self.to_chip.clear()
                 termios.tcflush(self.slave, termios.TCIOFLUSH)
                 self.held = True
                 self.event("reset-held")
@@ -143,32 +157,57 @@ class Board:
                 raise RuntimeError(f"ESP emulator exited: {self.process.returncode}")
             if self.release_at is not None and time.monotonic() >= self.release_at:
                 self.release_reset()
-            readers = [self.modem, self.master]
-            if len(self.pending) < 65536 or self.mode == "normal" or self.held:
+            readers = [self.modem]
+            if len(self.to_chip) < QUEUE_LIMIT:
+                readers.append(self.master)
+            if self.held or len(self.pending) < QUEUE_LIMIT:
                 readers.append(self.uart)
-            writers = [self.master] if self.pending and not self.held else []
+            writers = []
+            if not self.held:
+                if self.pending:
+                    writers.append(self.master)
+                if self.to_chip:
+                    writers.append(self.uart)
             ready, writable, _ = select.select(readers, writers, [], 0.01)
             if self.modem in ready:
                 self.update_lines(self.modem.recv(1)[0])
             if self.master in ready:
                 try:
-                    data = os.read(self.master, 65536)
+                    data = os.read(self.master, min(65536, QUEUE_LIMIT - len(self.to_chip)))
                 except BlockingIOError:
                     data = b""
-                if data and not self.held:
-                    self.uart.sendall(data)
+                if data:
+                    self.traffic("usb-to-bridge" if not self.held else "usb-during-reset", data)
+                    if not self.held:
+                        self.to_chip.extend(data)
             if self.uart in ready:
-                data = self.uart.recv(65536)
-                if not data:
+                try:
+                    data = self.uart.recv(65536 if self.held else
+                                          min(65536, QUEUE_LIMIT - len(self.pending)))
+                except BlockingIOError:
+                    data = None
+                if data == b"":
                     raise RuntimeError("UART disconnected")
-                self.uart_log.write(data)
-                if not self.held:
-                    self.pending.extend(data)
-                    if self.mode == "normal" and len(self.pending) > 65536:
-                        del self.pending[:-65536]
+                if data:
+                    self.uart_log.write(data)
+                    self.traffic("chip-to-bridge", data)
+                    if not self.held:
+                        self.pending.extend(data)
+            if self.uart in writable and self.to_chip and not self.held:
+                try:
+                    count = self.uart.send(self.to_chip)
+                    data = bytes(self.to_chip[:count])
+                    self.tx_log.write(data)
+                    self.traffic("bridge-to-chip", data)
+                    del self.to_chip[:count]
+                except BlockingIOError:
+                    pass
             if self.master in writable and self.pending and not self.held:
                 try:
                     count = os.write(self.master, self.pending)
+                    data = bytes(self.pending[:count])
+                    self.delivered_log.write(data)
+                    self.traffic("bridge-to-usb", data)
                     del self.pending[:count]
                 except BlockingIOError:
                     pass
@@ -181,6 +220,9 @@ class Board:
         self.log.close()
         self.uart_log.close()
         self.events.close()
+        self.tx_log.close()
+        self.delivered_log.close()
+        self.trace.close()
 
 
 def main():

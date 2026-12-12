@@ -5,6 +5,7 @@ mode="$1"
 case "$mode" in prepare|test) ;; *) exit 2 ;; esac
 mkdir -p .state out "$ANDROID_USER_HOME" "$ANDROID_AVD_HOME"
 state="$PWD/.state/board"
+qmp="$PWD/.state/flash-qmp.sock"
 rm -rf "$state"
 mkdir -p "$state"
 export ANDROID_SERIAL=emulator-5554
@@ -52,8 +53,15 @@ cleanup() {
       fi
     fi
     rm -f .cache/lumina/cache.tar.tmp
-    timeout 15 adb logcat -d -t 1000 >out/android-logcat.log 2>&1 || true
-    timeout 15 adb shell dumpsys usb >out/android-usb.log 2>&1 || true
+    mkdir -p out/android-traces
+    timeout 60 adb exec-out run-as "$app" tar -cf - -C files/t . >out/android-traces.tar 2>out/android-traces/collection.log || true
+    if tar -tf out/android-traces.tar >/dev/null 2>&1; then
+      tar -xf out/android-traces.tar -C out/android-traces
+    fi
+    timeout 30 adb logcat -b all -d >out/android-logcat.log 2>&1 || true
+    timeout 15 adb shell -T dumpsys usb >out/android-usb.log 2>&1 || true
+    timeout 15 adb shell -T dumpsys package "$app" >out/android-package.log 2>&1 || true
+    timeout 15 adb shell -T mount >out/android-mounts.log 2>&1 || true
   fi
   [[ -z "$logcat" ]] || kill "$logcat" 2>/dev/null || true
   if [[ "$rc" != 0 && -n "$emu" && "$mode" == prepare ]]; then
@@ -64,13 +72,14 @@ cleanup() {
   if [[ "$mode" == prepare && "$rc" == 0 && "$snapshot_ready" == true ]]; then
     mkdir -p .cache/avd
     cp -a --sparse=always "$ANDROID_AVD_HOME/." .cache/avd/
+    find .cache/avd -name "*.lock" -prune -exec rm -rf {} +
     echo "ready=true" >> "$GITHUB_OUTPUT"
   elif [[ "$mode" == prepare ]]; then
     echo "ready=false" >> "$GITHUB_OUTPUT"
   fi
   kill "$board" 2>/dev/null || true
   wait "$board" 2>/dev/null || true
-  for log in esp-emulator.log uart.log events.jsonl; do
+  for log in esp-emulator.log uart.log uart-tx.bin uart-delivered.bin uart-trace.jsonl events.jsonl; do
     [[ ! -f "$state/$log" ]] || cp "$state/$log" "out/$mode-$log"
   done
   if [[ "$rc" != 0 ]]; then
@@ -97,13 +106,14 @@ create_avd() {
 }
 start_emulator() {
   export ANDROID_SERIAL=emulator-5554
+  rm -f "$qmp"
   ESP32_SERIAL_TTY="$state/serial" ESP32_MODEM_SOCKET="$state/modem.sock" \
   LD_PRELOAD="$state/modem.so" \
   emulator -avd esp32-flash -port 5554 -no-window -no-audio -no-boot-anim -no-metrics \
     -no-snapshot-save -writable-system -partition-size 12288 -gpu swiftshader_indirect "$@" \
     -qemu -device qemu-xhci,id=flashusb \
     -chardev serial,id=flashuart,path="$state/serial" \
-    -device usb-serial,bus=flashusb.0,chardev=flashuart \
+    -qmp unix:"$qmp",server=on,wait=off \
     >>"out/$mode-android-emulator.log" 2>&1 &
   emu=$!
 }
@@ -216,7 +226,7 @@ adb shell -T input keyevent 82
 if [[ "$mode" == prepare ]]; then
   adb shell -T sync
   result=$(timeout 120 adb -s emulator-5554 emu avd snapshot save clean_boot 2>&1 || true)
-  printf '%s\n' "$result"
+  printf '%s\n' "$result" | tee out/prepare-snapshot.log
   if [[ "$result" == *OK* && "$result" != *KO* &&
         -s "$ANDROID_AVD_HOME/esp32-flash.avd/snapshots/clean_boot/snapshot.pb" ]]; then
     snapshot_ready=true
@@ -224,6 +234,11 @@ if [[ "$mode" == prepare ]]; then
   exit 0
 fi
 
+echo "Attaching FTDI USB Serial"
+python3 host/qmp.py "$qmp" 2>&1 | tee out/test-qmp.log
+adb shell -T dumpsys usb >out/android-usb-before.log
+adb shell -T getenforce >out/android-selinux.log
+adb shell -T id >out/android-shell-identity.log
 echo "Installing instrumentation APK"
 adb install -r out/flash.apk
 if [[ -s .cache/lumina/cache.tar ]]; then
