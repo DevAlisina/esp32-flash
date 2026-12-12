@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="org.espflash.integration">
+    <uses-sdk android:minSdkVersion="28" android:targetSdkVersion="28"/>
+    <uses-permission android:name="android.permission.INTERNET"/>
+    <uses-feature android:name="android.hardware.usb.host" android:required="true"/>
+    <application android:label="ESP32 Flash" android:debuggable="true"
+        android:allowBackup="false" android:extractNativeLibs="true"/>
+    <instrumentation android:name=".Runner" android:targetPackage="org.espflash.integration"
+        android:label="USB flash integration"/>
+</manifest>

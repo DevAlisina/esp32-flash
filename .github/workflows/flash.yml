@@ -1,0 +1,87 @@
+name: ESP32 Flash
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  flash:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    env:
+      ANDROID_HOME: ${{ github.workspace }}/.cache/android-sdk
+      ANDROID_SDK_ROOT: ${{ github.workspace }}/.cache/android-sdk
+      ANDROID_USER_HOME: ${{ runner.temp }}/android-user
+      ANDROID_EMULATOR_HOME: ${{ runner.temp }}/android-user
+      ANDROID_AVD_HOME: ${{ runner.temp }}/android-user/avd
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Host tools and storage
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc unzip zip jq
+          df -h
+          python3 -m unittest discover -s host -p 'test_*.py'
+      - name: Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Cache Android SDK
+        uses: actions/cache@v4
+        with:
+          path: .cache/android-sdk
+          key: android-sdk-linux-15859902-api34-ndk27d-build35-v1
+      - name: Android SDK
+        run: bash ci/sdk.sh
+      - name: Cache ESP emulator
+        uses: actions/cache@v4
+        with:
+          path: .cache/esp-emu
+          key: esp-emu-linux-x86_64-1.5.0
+      - name: ESP emulator
+        run: |
+          mkdir -p .cache/esp-emu
+          if ! find .cache/esp-emu -type f -name esp-emu | grep -q .; then
+            curl -fL --retry 3 https://github.com/espressif/esp-emulator/releases/download/v1.5.0/esp-emu-1.5.0-x86_64-unknown-linux-gnu.tar.gz -o "$RUNNER_TEMP/esp-emu.tar.gz"
+            echo '6913e0dca08023ed0e298499a05ef05518feecfca8c6812ca93ebd9fe5adb9c9  '"$RUNNER_TEMP/esp-emu.tar.gz" | sha256sum -c -
+            tar -xzf "$RUNNER_TEMP/esp-emu.tar.gz" -C .cache/esp-emu
+          fi
+      - name: Cache ESP firmware
+        uses: actions/cache@v4
+        with:
+          path: .cache/firmware
+          key: esp32c3-firmware-idf-5.5.2-${{ hashFiles('firmware/**', 'ci/firmware.sh') }}
+      - name: Build firmware
+        run: bash ci/firmware.sh
+      - name: Lumina release
+        id: lumina
+        run: |
+          gh api repos/KudoPixel/lumina-packages-v2/releases/tags/x86_64 > "$RUNNER_TEMP/lumina.json"
+          bootstrap=$(jq -er '.assets[] | select(.name=="lumina-bootstrap.tar.gz") | .digest | sub("^sha256:";"")' "$RUNNER_TEMP/lumina.json")
+          db=$(jq -er '.assets[] | select(.name=="lumina.db") | .digest | sub("^sha256:";"")' "$RUNNER_TEMP/lumina.json")
+          echo "BOOTSTRAP_SHA=$bootstrap" >> "$GITHUB_ENV"
+          echo "snapshot=$bootstrap-$db" >> "$GITHUB_OUTPUT"
+      - name: Cache Lumina archives
+        uses: actions/cache@v4
+        with:
+          path: .cache/lumina
+          key: lumina-x86_64-${{ steps.lumina.outputs.snapshot }}
+          restore-keys: lumina-x86_64-
+      - name: Build Android test APK
+        run: bash android/build.sh
+      - name: USB firmware flash
+        run: bash ci/run.sh
+      - name: Test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: esp32-flash-results
+          path: out/
+          if-no-files-found: warn

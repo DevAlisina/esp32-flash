@@ -1,0 +1,187 @@
+#!/usr/bin/env python3
+import argparse
+import json
+import os
+import pathlib
+import select
+import signal
+import socket
+import subprocess
+import time
+import tty
+
+FLASH_SIZE = 4 * 1024 * 1024
+UART = ("127.0.0.1", 5560)
+CONTROL = ("127.0.0.1", 5561)
+EN_RELEASE_DELAY = 0.015
+
+
+def connect(address, process, timeout=25):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if process.poll() is not None:
+            raise RuntimeError(f"ESP emulator exited: {process.returncode}")
+        try:
+            return socket.create_connection(address, timeout=1)
+        except OSError:
+            time.sleep(0.1)
+    raise TimeoutError(f"Socket not ready: {address}")
+
+
+def levels(flags):
+    dtr, rts = bool(flags & 1), bool(flags & 2)
+    return not (rts and not dtr), not (dtr and not rts)
+
+
+class Board:
+    def __init__(self, args):
+        self.args = args
+        self.directory = pathlib.Path(args.state).resolve()
+        self.directory.mkdir(parents=True, exist_ok=True)
+        self.flash = self.directory / "flash.bin"
+        seed = pathlib.Path(args.seed).read_bytes()
+        if len(seed) > FLASH_SIZE:
+            raise ValueError("Seed exceeds flash capacity")
+        self.flash.write_bytes(seed + b"\xff" * (FLASH_SIZE - len(seed)))
+        self.master, self.slave = os.openpty()
+        tty.setraw(self.slave)
+        self.tty_path = self.directory / "serial"
+        self.tty_path.unlink(missing_ok=True)
+        self.tty_path.symlink_to(os.ttyname(self.slave))
+        self.modem_path = self.directory / "modem.sock"
+        self.modem_path.unlink(missing_ok=True)
+        self.modem = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        self.modem.bind(str(self.modem_path))
+        self.log = (self.directory / "esp-emulator.log").open("ab", buffering=0)
+        self.uart_log = (self.directory / "uart.log").open("ab", buffering=0)
+        self.events = (self.directory / "events.jsonl").open("a", buffering=1)
+        self.process = self.uart = None
+        self.flags = 0
+        self.held = False
+        self.release_at = None
+        self.mode = None
+
+    def event(self, kind, **fields):
+        self.events.write(json.dumps({"event": kind, **fields}) + "\n")
+
+    def control(self, command):
+        with connect(CONTROL, self.process) as conn:
+            conn.settimeout(15)
+            conn.sendall((command + "\n").encode())
+            conn.shutdown(socket.SHUT_WR)
+            with conn.makefile("rb") as stream:
+                response = stream.readline().decode().strip()
+            if not response.startswith("ok"):
+                raise RuntimeError(f"Control {command}: {response}")
+
+    def stop_chip(self):
+        if self.uart is not None:
+            self.uart.close()
+            self.uart = None
+        if self.process is not None:
+            if self.process.poll() is None:
+                self.process.terminate()
+                try:
+                    self.process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    self.process.kill()
+                    self.process.wait()
+            self.process = None
+
+    def boot(self, mode):
+        self.stop_chip()
+        strap = "0x02" if mode == "download" else "0x08"
+        self.process = subprocess.Popen([
+            self.args.emulator, "--chip", "esp32c3", "--firmware", str(self.flash),
+            "--strap-mode", strap, "--uart-tcp", f"{UART[0]}:{UART[1]}",
+            "--control-tcp", f"{CONTROL[0]}:{CONTROL[1]}",
+        ], stdin=subprocess.DEVNULL, stdout=self.log, stderr=subprocess.STDOUT)
+        self.uart = connect(UART, self.process)
+        self.uart.settimeout(5)
+        self.control("ping")
+        self.mode = mode
+        self.event("boot", mode=mode)
+
+    def update_lines(self, flags):
+        self.flags = flags
+        en, boot = levels(flags)
+        self.event("lines", dtr=bool(flags & 1), rts=bool(flags & 2),
+                   en=int(en), boot=int(boot))
+        if not en:
+            self.release_at = None
+            if not self.held:
+                self.control("en low")
+                self.held = True
+                self.event("reset-held")
+        elif self.held and self.release_at is None:
+            self.release_at = time.monotonic() + EN_RELEASE_DELAY
+
+    def release_reset(self):
+        en, boot = levels(self.flags)
+        if not en:
+            return
+        snapshot = self.directory / "flash-next.bin"
+        self.control(f"read-region 0 {FLASH_SIZE} {snapshot}")
+        if snapshot.stat().st_size != FLASH_SIZE:
+            raise RuntimeError("Incomplete flash snapshot")
+        self.stop_chip()
+        snapshot.replace(self.flash)
+        self.held = False
+        self.release_at = None
+        self.boot("normal" if boot else "download")
+
+    def run(self):
+        self.boot("normal")
+        (self.directory / "ready").touch()
+        while True:
+            if self.process.poll() is not None:
+                raise RuntimeError(f"ESP emulator exited: {self.process.returncode}")
+            if self.release_at is not None and time.monotonic() >= self.release_at:
+                self.release_reset()
+            ready, _, _ = select.select([self.modem, self.master, self.uart], [], [], 0.01)
+            if self.modem in ready:
+                self.update_lines(self.modem.recv(1)[0])
+            if self.master in ready:
+                data = os.read(self.master, 65536)
+                if data and not self.held:
+                    self.uart.sendall(data)
+            if self.uart in ready:
+                data = self.uart.recv(65536)
+                if not data:
+                    raise RuntimeError("UART disconnected")
+                self.uart_log.write(data)
+                if not self.held:
+                    view = memoryview(data)
+                    while view:
+                        view = view[os.write(self.master, view):]
+
+    def close(self):
+        self.stop_chip()
+        self.modem.close()
+        os.close(self.master)
+        os.close(self.slave)
+        self.log.close()
+        self.uart_log.close()
+        self.events.close()
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--emulator", required=True)
+    parser.add_argument("--seed", required=True)
+    parser.add_argument("--state", required=True)
+    args = parser.parse_args()
+    board = Board(args)
+    def terminate(*_):
+        raise KeyboardInterrupt
+    signal.signal(signal.SIGTERM, terminate)
+    try:
+        board.run()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        board.close()
+
+
+if __name__ == "__main__":
+    main()

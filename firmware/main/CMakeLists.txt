@@ -1,0 +1,5 @@
+idf_component_register(SRCS "main.c" INCLUDE_DIRS ".")
+if(NOT DEFINED BOOT_MARKER)
+    set(BOOT_MARKER "ESP32_FLASH_OK")
+endif()
+target_compile_definitions(${COMPONENT_LIB} PRIVATE BOOT_MARKER="${BOOT_MARKER}")
