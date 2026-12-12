@@ -8,6 +8,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
+#include <termios.h>
 #include <unistd.h>
 
 typedef int (*ioctl_fn)(int, unsigned long, ...);
@@ -19,6 +20,22 @@ static int adapter_fd(int fd)
     struct stat target, current;
     return path && stat(path, &target) == 0 && fstat(fd, &current) == 0 &&
            S_ISCHR(current.st_mode) && current.st_rdev == target.st_rdev;
+}
+
+int tcsetattr(int fd, int action, const struct termios *settings)
+{
+    typedef int (*tcsetattr_fn)(int, int, const struct termios *);
+    tcsetattr_fn original = (tcsetattr_fn)dlsym(RTLD_NEXT, "tcsetattr");
+    if (!original) { errno = ENOSYS; return -1; }
+    if (!settings || !adapter_fd(fd)) return original(fd, action, settings);
+
+    /* The PTY transports binary UART frames; retain baud and framing
+     * while disabling terminal input and output processing. */
+    struct termios raw = *settings;
+    tcflag_t framing = raw.c_cflag;
+    cfmakeraw(&raw);
+    raw.c_cflag = framing;
+    return original(fd, action, &raw);
 }
 
 static int publish(int bits)
